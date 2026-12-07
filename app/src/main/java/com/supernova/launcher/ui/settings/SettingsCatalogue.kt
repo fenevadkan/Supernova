@@ -18,6 +18,7 @@ import com.supernova.launcher.ui.FolderPreviewStyle
 import androidx.annotation.StringRes
 import com.supernova.launcher.gesture.Gesture
 import com.supernova.launcher.gesture.GestureAction
+import com.supernova.launcher.gesture.GestureBinding
 import com.supernova.launcher.gesture.GestureDefaults
 import com.supernova.launcher.gesture.HomeButtonAction
 import com.supernova.launcher.search.WebProvider
@@ -79,10 +80,14 @@ object SettingsCatalogue {
         val showLicense: () -> Unit = {},
         val showWhatsNew: () -> Unit = {},
         val editGesture: (Gesture) -> Unit = {},
+        val editHomeButton: () -> Unit = {},
         val pickLockMethod: () -> Unit = {},
         val editHiddenApps: () -> Unit = {},
         val editSearchChips: () -> Unit = {},
         val pickDrawerGrid: () -> Unit = {},
+        // Show keyboard turned on while the drawer field opens global
+        // search: asks to turn that off (#482).
+        val confirmDrawerKeyboard: () -> Unit = {},
         val editFolderIcon: () -> Unit = {},
         val editBadgedApps: () -> Unit = {},
         val postTestBadge: () -> Unit = {},
@@ -212,8 +217,8 @@ object SettingsCatalogue {
             EnumLabels.of(gesture),
             subtitle = { prefs ->
                 val binding = GestureDefaults.decode(prefs.gestureBindings)[gesture]
-                    ?: com.supernova.launcher.gesture.GestureBinding(GestureAction.NONE)
-                binding.label ?: context.getString(EnumLabels.of(binding.action))
+                    ?: GestureBinding(GestureAction.NONE)
+                bindingLabel(context, binding)
             },
             onClick = { actions.editGesture(gesture) }
         )
@@ -289,12 +294,18 @@ object SettingsCatalogue {
         needsOn(R.string.dock_bg_style, it.dockBgStyle == DockBgStyle.NONE)
     }
 
-    // A page's master switch off: the rows it governs stay listed, greyed,
-    // and a tap on one leads to it (SettingItem.waitsOn).
+    // A whole feature off, by its switch or its None: the rows it governs
+    // stay listed, greyed, and a tap on one leads to it (SettingItem.waitsOn;
+    // blockedWhen gives the reason when it is on another page). A row that
+    // doesn't apply to the choice made, or only refines a switch that is
+    // off, is hidden instead (hiddenWhen) (#406).
     private val noAnimations: (LauncherPrefs) -> Boolean = { it.disableAnimations }
     private val dockOff: (LauncherPrefs) -> Boolean = { !it.dockEnabled }
     private val feedOff: (LauncherPrefs) -> Boolean = { !it.feedEnabled }
     private val badgesOff: (LauncherPrefs) -> Boolean = { !it.badges }
+    private val indicatorOff: (LauncherPrefs) -> Boolean = { it.pageIndicatorStyle == IndicatorStyle.NONE }
+    private val tabsOff: (LauncherPrefs) -> Boolean = { it.drawerTabBar == DrawerTabBar.NONE }
+    private val statusBarOff: (LauncherPrefs) -> Boolean = { it.hideStatusBar }
     // Home's Infinite scroll, on its own page, stands in for swipe left and right.
     private val infiniteScrollHidden: (LauncherPrefs) -> SettingItem.HiddenBy? = {
         needsOff(R.string.infinite_scroll, it.infiniteScroll, R.string.settings_section_home)
@@ -449,7 +460,8 @@ object SettingsCatalogue {
                     R.string.wallpaper_zoom,
                     get = { it.wallpaperZoom },
                     set = { viewModel.set(Pref.wallpaperZoom, it) }
-                ).takeIf { com.supernova.launcher.ui.WallpaperZoom.supported },
+                ).waitsOn(R.string.disable_animations, noAnimations)
+                    .takeIf { com.supernova.launcher.ui.WallpaperZoom.supported },
                 SettingItem.Toggle(
                     R.string.show_scrims,
                     get = { it.showScrims },
@@ -491,8 +503,9 @@ object SettingsCatalogue {
                 rows.choice(
                     R.string.status_bar_icons, StatusBarIcons.entries,
                     { it.darkStatusIcons }, { EnumLabels.of(it) }
-                ) { viewModel.set(Pref.darkStatusIcons, it) }.hiddenWhen {
-                    needsOff(R.string.hide_status_bar, it.hideStatusBar)
+                ) { viewModel.set(Pref.darkStatusIcons, it) }.waitsOn(R.string.hide_status_bar) {
+                    // The navigation buttons can take this color too.
+                    statusBarOff(it) && it.navBarButtons != NavBarButtons.STATUS_BAR
                 },
                 rows.choice(
                     R.string.nav_bar_buttons, NavBarButtons.entries,
@@ -502,7 +515,7 @@ object SettingsCatalogue {
                     R.string.transparent_status,
                     get = { it.transparentStatus },
                     set = { viewModel.set(Pref.transparentStatus, it) }
-                ),
+                ).waitsOn(R.string.hide_status_bar, statusBarOff),
                 SettingItem.Toggle(
                     R.string.transparent_nav,
                     get = { it.transparentNav },
@@ -529,15 +542,13 @@ object SettingsCatalogue {
                 // Default follows the labels' color.
                 rows.color(
                     R.string.page_indicator_color, { it.pageIndicatorColor }
-                ) { viewModel.set(Pref.pageIndicatorColor, it) }.hiddenWhen {
-                    dependsOn(R.string.page_indicator, it.pageIndicatorStyle == IndicatorStyle.NONE)
-                },
+                ) { viewModel.set(Pref.pageIndicatorColor, it) }.waitsOn(R.string.page_indicator, indicatorOff),
                 SettingItem.Toggle(
                     R.string.page_indicator_auto_hide,
                     get = { it.pageIndicatorAutoHide },
                     set = { viewModel.set(Pref.pageIndicatorAutoHide, it) },
                     subtitle = R.string.page_indicator_auto_hide_summary
-                ).hiddenWhen { dependsOn(R.string.page_indicator, it.pageIndicatorStyle == IndicatorStyle.NONE) },
+                ).waitsOn(R.string.page_indicator, indicatorOff),
                 SettingItem.Toggle(
                     R.string.infinite_scroll,
                     get = { it.infiniteScroll },
@@ -776,18 +787,40 @@ object SettingsCatalogue {
                     R.string.drawer_grid,
                     subtitle = { prefs ->
                         val auto = context.getString(R.string.drawer_columns_auto)
-                        context.getString(
+                        fun grid(rows: Int, cols: Int) = context.getString(
                             R.string.drawer_grid_value,
-                            prefs.drawerRows.takeIf { it > 0 }?.toString() ?: auto,
-                            prefs.drawerColumns.takeIf { it > 0 }?.toString() ?: auto
+                            rows.takeIf { it > 0 }?.toString() ?: auto,
+                            cols.takeIf { it > 0 }?.toString() ?: auto
                         )
+                        val portrait = grid(prefs.drawerRows, prefs.drawerColumns)
+                        // The landscape grid (#472) shows once it is set.
+                        if (prefs.drawerRowsLand > 0 || prefs.drawerColumnsLand > 0) {
+                            context.getString(
+                                R.string.drawer_grid_value_land,
+                                portrait,
+                                grid(prefs.drawerRowsLand, prefs.drawerColumnsLand)
+                            )
+                        } else {
+                            portrait
+                        }
                     },
                     onClick = actions.pickDrawerGrid
                 ).hiddenWhen { dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.VERTICAL_LIST) },
+                // A field that hands its taps to global search takes no
+                // typing, so no keyboard comes with the drawer: the switch
+                // reads off then. Turning it on asks to make the field the
+                // drawer's own again (#482).
                 SettingItem.Toggle(
                     R.string.drawer_auto_keyboard,
-                    get = { it.drawerAutoKeyboard },
-                    set = { viewModel.set(Pref.drawerAutoKeyboard, it) }
+                    get = { it.drawerAutoKeyboard && !SearchBarPrefs.drawerBar(it).globalOnTap },
+                    set = { on ->
+                        val global = SearchBarPrefs.drawerBar(viewModel.state.value.prefs).globalOnTap
+                        if (on && global) {
+                            actions.confirmDrawerKeyboard()
+                        } else {
+                            viewModel.set(Pref.drawerAutoKeyboard, on)
+                        }
+                    }
                 ).blockedWhen {
                     R.string.needs_drawer_search_bar.takeUnless { _ ->
                         SearchBarConfig.decode(it.searchBarConfig).drawer.enabled
@@ -882,10 +915,16 @@ object SettingsCatalogue {
                     get = { it.drawerLabels },
                     set = { viewModel.set(Pref.drawerLabels, it) }
                 ).hiddenWhen { dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.VERTICAL_LIST) },
+                // The list style always shows its labels, and has no grid rows.
                 *labelOverrideItems(context, viewModel, actions, LabelContext.DRAWER) {
-                    needsOn(R.string.drawer_labels, !it.drawerLabels)
+                    needsOn(
+                        R.string.drawer_labels, !it.drawerLabels && it.drawerStyle != DrawerStyle.VERTICAL_LIST
+                    )
                 }.toTypedArray(),
-                evenRowsItem(viewModel, LabelContext.DRAWER) { needsOn(R.string.drawer_labels, !it.drawerLabels) },
+                evenRowsItem(viewModel, LabelContext.DRAWER) {
+                    dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.VERTICAL_LIST)
+                        ?: needsOn(R.string.drawer_labels, !it.drawerLabels)
+                },
                 SettingItem.Toggle(
                     R.string.drawer_fast_scroller,
                     get = { it.drawerFastScroller },
@@ -928,23 +967,17 @@ object SettingsCatalogue {
                     R.string.drawer_tab_style, DrawerTabStyle.entries,
                     { it.drawerTabStyle }, { EnumLabels.of(it) },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() || viewModel.hasWorkApps() }
-                ) { viewModel.set(Pref.drawerTabStyle, it) }.hiddenWhen {
-                    dependsOn(R.string.drawer_tab_bar, it.drawerTabBar == DrawerTabBar.NONE)
-                },
+                ) { viewModel.set(Pref.drawerTabStyle, it) }.waitsOn(R.string.drawer_tab_bar, tabsOff),
                 rows.choice(
                     R.string.drawer_tab_content, DrawerTabContent.entries,
                     { it.drawerTabContent }, { EnumLabels.of(it) },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() || viewModel.hasWorkApps() }
-                ) { viewModel.set(Pref.drawerTabContent, it) }.hiddenWhen {
-                    dependsOn(R.string.drawer_tab_bar, it.drawerTabBar == DrawerTabBar.NONE)
-                },
+                ) { viewModel.set(Pref.drawerTabContent, it) }.waitsOn(R.string.drawer_tab_bar, tabsOff),
                 rows.choice(
                     R.string.drawer_tab_align, DrawerTabAlign.entries,
                     { it.drawerTabAlign }, { EnumLabels.of(it) },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() || viewModel.hasWorkApps() }
-                ) { viewModel.set(Pref.drawerTabAlign, it) }.hiddenWhen {
-                    dependsOn(R.string.drawer_tab_bar, it.drawerTabBar == DrawerTabBar.NONE)
-                },
+                ) { viewModel.set(Pref.drawerTabAlign, it) }.waitsOn(R.string.drawer_tab_bar, tabsOff),
                 SettingItem.Toggle(
                     R.string.drawer_work_tab,
                     get = { it.drawerWorkTab },
@@ -972,13 +1005,13 @@ object SettingsCatalogue {
                         ) { viewModel.set(Pref.drawerDefaultTab, it) }
                     },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() }
-                ),
+                ).waitsOn(R.string.drawer_tab_bar, tabsOff),
                 SettingItem.Toggle(
                     R.string.drawer_hide_all_tab,
                     get = { it.drawerHideAllTab },
                     set = { viewModel.set(Pref.drawerHideAllTab, it) },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() }
-                ),
+                ).waitsOn(R.string.drawer_tab_bar, tabsOff),
                 SettingItem.Row(
                     R.string.hidden_apps,
                     subtitle = { _ ->
@@ -1008,7 +1041,9 @@ object SettingsCatalogue {
                     set = { viewModel.set(Pref.drawerTabsNoSwipe, it) },
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() || viewModel.hasWorkApps() },
                     subtitle = R.string.drawer_isolate_tabs_summary
-                ),
+                    // Sideways swipes turn the paged style's pages.
+                ).hiddenWhen { dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.PAGED_GRID) }
+                    .waitsOn(R.string.drawer_tab_bar, tabsOff),
                 // Swiping past the last tab lands on the first (#234). Tab
                 // swipes are off with Isolate tabs and in the paged style.
                 SettingItem.Toggle(
@@ -1018,9 +1053,9 @@ object SettingsCatalogue {
                     visibleIf = { viewModel.drawerTabGroups().isNotEmpty() || viewModel.hasWorkApps() },
                     subtitle = R.string.drawer_tabs_loop_summary
                 ).hiddenWhen {
-                    needsOff(R.string.drawer_isolate_tabs, it.drawerTabsNoSwipe)
-                        ?: dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.PAGED_GRID)
-                },
+                    dependsOn(R.string.drawer_style, it.drawerStyle == DrawerStyle.PAGED_GRID)
+                        ?: needsOff(R.string.drawer_isolate_tabs, it.drawerTabsNoSwipe)
+                }.waitsOn(R.string.drawer_tab_bar, tabsOff),
                 SettingItem.Toggle(
                     R.string.smart_folders,
                     get = { it.smartFolders },
@@ -1057,7 +1092,8 @@ object SettingsCatalogue {
                 // Custom asks for its URL first, and stays as it was on Cancel.
                 rows.choiceText(
                     R.string.search_web_provider, WebProvider.entries,
-                    { it.searchWebProvider }, { it.displayName }
+                    { it.searchWebProvider },
+                    { if (it == WebProvider.CUSTOM) context.getString(R.string.search_web_custom) else it.displayName }
                 ) {
                     if (it == WebProvider.CUSTOM) {
                         actions.editSearchUrl(true)
@@ -1068,9 +1104,10 @@ object SettingsCatalogue {
                 SettingItem.Row(
                     R.string.search_web_custom_url,
                     subtitle = { it.searchWebCustomUrl },
-                    onClick = { actions.editSearchUrl(false) },
-                    visibleIf = { it.searchWebProvider == WebProvider.CUSTOM }
-                ),
+                    onClick = { actions.editSearchUrl(false) }
+                ).hiddenWhen {
+                    dependsOn(R.string.search_web_provider, it.searchWebProvider != WebProvider.CUSTOM)
+                },
                 SettingItem.Toggle(
                     R.string.search_contacts,
                     get = { it.searchContacts },
@@ -1347,17 +1384,19 @@ object SettingsCatalogue {
             listOf(
                 SettingItem.Preview(PreviewKind.FOLDER),
                 SettingItem.Header(R.string.group_folder_icon),
-                rows.choice(
-                    R.string.folder_preview_style, FolderPreviewStyle.entries,
-                    { it.folderPreviewStyle }, { EnumLabels.of(it) },
-                    onPick = { viewModel.set(Pref.folderPreviewStyle, it) }
-                ),
+                // The switch first: its own arrangement takes every style's
+                // place, so the style goes while it is on.
                 SettingItem.Toggle(
                     R.string.folder_prioritize_first,
                     get = { it.folderPrioritizeFirst },
                     set = { viewModel.set(Pref.folderPrioritizeFirst, it) },
                     subtitle = R.string.folder_prioritize_first_summary
                 ),
+                rows.choice(
+                    R.string.folder_preview_style, FolderPreviewStyle.entries,
+                    { it.folderPreviewStyle }, { EnumLabels.of(it) },
+                    onPick = { viewModel.set(Pref.folderPreviewStyle, it) }
+                ).hiddenWhen { needsOff(R.string.folder_prioritize_first, it.folderPrioritizeFirst) },
                 SettingItem.Row(
                     R.string.folder_icon_appearance,
                     onClick = actions.editFolderIcon
@@ -1557,7 +1596,7 @@ object SettingsCatalogue {
                 ),
                 SettingItem.Header(R.string.group_label_rows),
                 rows.color(R.string.label_color, { it.labelColor }) { viewModel.set(Pref.labelColor, it) },
-                // Bulk undo for labels hidden one app or shortcut at a time.
+                // Bulk undo for labels hidden one app, folder or shortcut at a time.
                 SettingItem.Row(
                     R.string.reset_hidden_labels,
                     subtitle = { _ ->
@@ -1568,6 +1607,9 @@ object SettingsCatalogue {
                             listOfNotNull(
                                 count.apps.takeIf { it > 0 }?.let {
                                     context.resources.getQuantityString(R.plurals.custom_icon_apps, it, it)
+                                },
+                                count.folders.takeIf { it > 0 }?.let {
+                                    context.resources.getQuantityString(R.plurals.custom_icon_folders, it, it)
                                 },
                                 count.shortcuts.takeIf { it > 0 }?.let {
                                     context.resources.getQuantityString(R.plurals.custom_icon_shortcuts, it, it)
@@ -1672,7 +1714,7 @@ object SettingsCatalogue {
                     R.string.badge_test,
                     subtitle = { context.getString(R.string.badge_test_summary) },
                     onClick = actions.postTestBadge
-                ).describedBy(R.string.badge_test_summary),
+                ).describedBy(R.string.badge_test_summary).waitsOn(R.string.badges, badgesOff),
                 // Popup menu (Part A): row configuration dialog + the
                 // notification-lines toggle. Lives here because the popup is
                 // an icon-level surface; its colors live in the Style tab.
@@ -1780,22 +1822,19 @@ object SettingsCatalogue {
                 SettingItem.Header(R.string.group_home_button),
                 // Supersedes the legacy homeSearch toggle; the pref remains
                 // underneath as the "" fallback.
-                rows.choice(
-                    R.string.home_button_action, HomeButtonAction.choices,
-                    { HomeButtonAction.effective(it.homeButtonAction, it.homeSearch) }, { EnumLabels.of(it) }
-                ) { action ->
-                    viewModel.set(Pref.homeButtonAction, action.name)
-                    // Mirror the legacy pref so old builds and backups derive the
-                    // same behavior, like badgeStyle keeps badgeCounts in sync.
-                    viewModel.set(Pref.homeSearch, action == GestureAction.OPEN_SEARCH)
-                },
+                SettingItem.Row(
+                    R.string.home_button_action,
+                    subtitle = {
+                        bindingLabel(context, HomeButtonAction.effective(it.homeButtonAction, it.homeSearch))
+                    },
+                    onClick = { actions.editHomeButton() }
+                ),
                 SettingItem.Toggle(
                     R.string.home_button_main_page_only,
                     get = { it.homeButtonOnMainPage },
                     set = { viewModel.set(Pref.homeButtonOnMainPage, it) }
-                ).hiddenWhen {
-                    val action = HomeButtonAction.effective(it.homeButtonAction, it.homeSearch)
-                    dependsOn(R.string.home_button_action, action == GestureAction.NONE)
+                ).waitsOn(R.string.home_button_action) {
+                    HomeButtonAction.effective(it.homeButtonAction, it.homeSearch).action == GestureAction.NONE
                 },
                 SettingItem.Toggle(
                     R.string.home_return_default_page,
@@ -1845,7 +1884,7 @@ object SettingsCatalogue {
                             ?.let {
                                 context.getString(
                                     R.string.auto_backups_latest,
-                                    java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))
+                                    com.supernova.launcher.AppFormat.dateTime(context, it)
                                 )
                             }
                             ?: context.getString(R.string.no_auto_backups)
@@ -2056,7 +2095,7 @@ object SettingsCatalogue {
             set(java.util.Calendar.HOUR_OF_DAY, minute / 60)
             set(java.util.Calendar.MINUTE, minute % 60)
         }
-        return android.text.format.DateFormat.getTimeFormat(context).format(time.time)
+        return com.supernova.launcher.AppFormat.time(context, time.timeInMillis)
     }
 
     // The per-context label block (B3/B4): a customize toggle plus the four
@@ -2142,7 +2181,6 @@ object SettingsCatalogue {
                 }
             }
         )
-        if (card.pinned) parts.add(context.getString(R.string.card_caption_pinned))
         return parts.joinToString(" \u00b7 ")
     }
 
@@ -2266,3 +2304,7 @@ internal object SearchBarPrefs {
         return prefs.copy(searchBarConfig = full.copy(drawer = change(full.drawer)).encode())
     }
 }
+
+// The app, shortcut or page a binding opens, else its action.
+private fun bindingLabel(context: Context, binding: GestureBinding): CharSequence =
+    binding.label ?: context.getString(EnumLabels.of(binding.action))

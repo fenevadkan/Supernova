@@ -28,11 +28,11 @@ android {
         applicationId = "com.supernova.launcher"
         minSdk = 28
         targetSdk = 36
-        versionCode = 29
-        versionName = "v0.2.9"
+        versionCode = 32
+        versionName = "v0.3.2"
         // For app/src/androidTest (SmokeTest): read its warning before
         // running it on a phone in use.
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "com.supernova.launcher.LauncherTestRunner"
     }
 
     signingConfigs {
@@ -52,6 +52,9 @@ android {
         // class name and the settings alias) stays com.supernova.launcher.
         debug {
             applicationIdSuffix = ".debug"
+            // English (XA) and Arabic (XB): made-up languages that show text
+            // left out of the translations, and text cut off once longer.
+            isPseudoLocalesEnabled = true
         }
         release {
             signingConfig = signingConfigs.findByName("release")
@@ -66,6 +69,22 @@ android {
 
     buildFeatures {
         viewBinding = true
+    }
+
+    // The app's language can be picked in Android's settings (13 and later),
+    // from the languages in res. A new values-xx folder is all it takes; the
+    // language of res/values is named in res/resources.properties.
+    androidResources {
+        generateLocaleConfig = true
+    }
+
+    // Settings > Language (AppLanguage) can switch to any language the app
+    // ships, so a Play bundle must keep them all in every install rather
+    // than only the phone's.
+    bundle {
+        language {
+            enableSplit = false
+        }
     }
 
     // No Google-encrypted dependency report in the APK signing block: F-Droid's
@@ -94,6 +113,10 @@ android {
         // "A newer version is available" isn't a defect in this code, and with
         // warningsAsErrors every upstream release would break the build.
         disable += setOf("AndroidGradlePluginVersion", "GradleDependency", "NewerVersionAvailable")
+        // Text not translated yet shows in English, so new text can land
+        // before its translations (TRANSLATING.md). What breaks a translation
+        // (one whose English is gone, a wrong placeholder) still fails.
+        disable += "MissingTranslation"
     }
 
     compileOptions {
@@ -118,6 +141,37 @@ androidComponents {
         variant.sources.assets?.addStaticSourceDirectory(
             rootProject.file("fastlane/metadata/android/en-US/changelogs").path
         )
+    }
+}
+
+// Gradle uninstalls the app after connected tests, which wipes a launcher's
+// home screen. They run only on CI's throwaway emulator, which passes
+// supernovaDisposable; on a phone, install both APKs and use `am instrument`.
+val disposableDevice = providers
+    .gradleProperty("android.testInstrumentationRunnerArguments.supernovaDisposable")
+    .orNull == "true"
+tasks.matching { it.name.startsWith("connected") && it.name.endsWith("AndroidTest") }.configureEach {
+    doFirst {
+        if (!disposableDevice) {
+            throw GradleException(
+                "Connected tests uninstall the app afterwards. On a phone, install the APKs and run " +
+                    "am instrument; on a throwaway emulator pass " +
+                    "-Pandroid.testInstrumentationRunnerArguments.supernovaDisposable=true"
+            )
+        }
+    }
+}
+
+// Unit tests bring detekt along, so a change that passes its tests can't
+// skip the static checks CI runs.
+tasks.matching { it.name == "testDebugUnitTest" }.configureEach { finalizedBy("detekt") }
+
+// Release APKs carry the git revision, which AGP can't read in a git worktree
+// (.git is a file there): the APK then differs from F-Droid's build of the tag.
+val inGitWorktree = rootProject.file(".git").isFile
+tasks.matching { it.name == "packageRelease" || it.name == "packageReleaseBundle" }.configureEach {
+    doFirst {
+        if (inGitWorktree) throw GradleException("Build release APKs from a normal clone, not a git worktree")
     }
 }
 
