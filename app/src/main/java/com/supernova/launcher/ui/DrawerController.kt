@@ -12,7 +12,9 @@ import android.view.ViewTreeObserver
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
+import androidx.core.graphics.createBitmap
 import androidx.core.view.doOnLayout
+import androidx.core.view.isGone
 import androidx.core.widget.doAfterTextChanged
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -23,6 +25,7 @@ import com.supernova.launcher.data.DrawerGroup
 import com.supernova.launcher.data.IconThread
 import com.supernova.launcher.data.LaunchableApp
 import com.supernova.launcher.data.LauncherPrefs
+import com.supernova.launcher.data.PausedApps
 import com.supernova.launcher.runLogged
 import com.supernova.launcher.search.AppSearchProvider
 import com.supernova.launcher.databinding.ActivityLauncherBinding
@@ -81,7 +84,11 @@ class DrawerController(
     // A group tab held and moved along the bar: the group tabs in a new order.
     // The selected tab's indicator colour, which a tab drag hides meanwhile.
     private var tabIndicatorColor = 0
-    private val tabReorder = TabReorder(binding.drawerTabs, indicatorColor = { tabIndicatorColor }) { names ->
+    private val tabReorder = TabReorder(
+        binding.drawerTabs,
+        indicatorColor = { tabIndicatorColor },
+        animationMs = { Animations.duration(viewModel.state.value.prefs, it) }
+    ) { names ->
         viewModel.setGroupOrder(com.supernova.launcher.data.DrawerGroupType.TAB, names)
     }
 
@@ -95,7 +102,9 @@ class DrawerController(
         onChip = { chip, query -> onChipSearch(chip, query) },
         onFolderClick = { view, folder -> onFolderClick(view, folder.group, folder.members) },
         onFolderLongPress = { view, folder -> onFolderLongPress(view, folder.group, folder.members) }
-    )
+    ).apply {
+        onFolderTouched = { folder, down -> this@DrawerController.onFolderTouched?.invoke(folder.members.size, down) }
+    }
 
     // The search field's background; mutated in place by applyStyle so the
     // config's radius/fill survive re-styles.
@@ -109,9 +118,13 @@ class DrawerController(
             peekHeight = 0
         }
 
-    // Fires on the settled sheet states, covering drag-dismiss as well as
-    // programmatic open/hide; the activity drives the wallpaper zoom from it.
+    // Fires as the sheet starts to open or close, a swipe's close included
+    // (and again as a swipe's settles); the activity drives the wallpaper
+    // zoom from it, so the two move together.
     var onOpenStateChanged: ((Boolean) -> Unit)? = null
+
+    // A folder of this many was touched, or let go of.
+    var onFolderTouched: ((Int, Boolean) -> Unit)? = null
 
     private var populated = false
     private var needsRefresh = false
@@ -162,9 +175,9 @@ class DrawerController(
     private var shownTabIndex = -1
     // +1 or -1 while a swipe's tab change is being applied, else 0 (a tap).
     private var swipeDirection = 0
-    // A swipe's lift that changed tab: how far the list was from where the
-    // next page would sit, and the finger's speed (TabSwipeDrag).
-    private var dragSettle: Pair<Float, Float>? = null
+    // Set while a swipe's landing picks the tab: the list is already where
+    // the new tab slid in, so it changes in place (TabSwipeDrag).
+    private var swipeLanding = false
     // Set while rebuildTabs picks the tab: no change the user made, no slide.
     private var rebuildingTabs = false
     private var renderedTabsKey: String? = null
@@ -201,24 +214,256 @@ class DrawerController(
     // A sideways swipe on the list moves to the neighbouring group tab (not
     // for the paged grid, which uses horizontal scroll for its pages).
     private fun attachTabSwipe() {
+        // From the first layout on, so the All tab's is known before the
+        // first swipe. The header rides in the list in a holder of its own,
+        // which is what the list stacks.
+        listHeader.addOnLayoutChangeListener { header, _, _, _, _, _, _, _, _ ->
+            val holder = header.parent as? View
+            if (holder != null && holder.parent === binding.drawerRecycler) recordHeaderHeight(holder.height)
+        }
         binding.drawerRecycler.addOnItemTouchListener(
             TabSwipeDrag(
                 binding.drawerListContainer,
-                swipeable = ::tabSwipeable,
-                hasTab = { delta -> adjacentTab(delta) != null },
-                onCommit = { delta, remaining, velocity ->
-                    dragSettle = remaining to velocity
-                    selectAdjacentTab(delta)
-                    // No change after all (the bar changed under the finger).
-                    if (dragSettle != null) {
-                        dragSettle = null
+                object : TabSwipeDrag.Host {
+                    override fun swipeable() = tabSwipeable()
+
+                    override fun hasTab(delta: Int) = adjacentTab(delta) != null
+
+                    override fun onOffset(offset: Float) = followTabSwipe(offset)
+
+                    override fun onLanded(delta: Int) {
+                        swipeLanding = true
+                        selectAdjacentTab(delta)
+                        swipeLanding = false
+                        // In place either way, also with no change after all
+                        // (the bar changed under the finger).
                         slideInTab(0)
                     }
-                },
-                animate = { Animations.enabled(viewModel.state.value.prefs) },
-                onMoving = { moving -> showFastScroller(!moving) }
+
+                    override fun animate() = Animations.enabled(viewModel.state.value.prefs)
+
+                    override fun onMoving(moving: Boolean) {
+                        if (moving) {
+                            // A tap's slide-in cut short leaves its fade and
+                            // layer, which would clip the neighbour beside it.
+                            binding.drawerListContainer.alpha = 1f
+                            binding.drawerListContainer.setLayerType(View.LAYER_TYPE_NONE, null)
+                        }
+                        showFastScroller(!moving)
+                    }
+
+                    // A sheet already on the move stays with the finger.
+                    override fun holdSheet(hold: Boolean) {
+                        behavior.isDraggable = !hold || behavior.state == BottomSheetBehavior.STATE_DRAGGING
+                    }
+
+                    override fun putSheetBack() {
+                        if (behavior.state != BottomSheetBehavior.STATE_DRAGGING) return
+                        // The list's scroll ends first: its end settles the
+                        // sheet closed, and this turns it round.
+                        binding.drawerRecycler.stopNestedScroll(androidx.core.view.ViewCompat.TYPE_TOUCH)
+                        behavior.state = BottomSheetBehavior.STATE_EXPANDED
+                    }
+                }
             )
         )
+    }
+
+    // The neighbouring tab's list, beside the drawer's while a swipe moves
+    // it, so the tab comes in with the finger the way a home page does. A
+    // list of its own in the list's container, a width to that side; the
+    // sheet stops clipping the container meanwhile, so it shows there.
+    private var peekList: EdgeFadeRecyclerView? = null
+    private var peekAdapter: AppDrawerAdapter? = null
+    private var peekIndex = -1
+    // The All tab's list header height (top row, sort strip), as last laid
+    // out: with no snapshot of it, the neighbour's list starts that far
+    // down, so its apps sit where they will once the tab lands.
+    private var allHeaderPx = 0
+
+    private fun followTabSwipe(offset: Float) {
+        val container = binding.drawerListContainer
+        val delta = if (offset < 0) 1 else -1
+        val next = if (offset == 0f) null else adjacentTab(delta)
+        if (next == null) {
+            hideTabPeek()
+            return
+        }
+        val peek = showTabPeek(next)
+        peek.translationX = delta * container.width.toFloat()
+        moveTabIndicator(next, abs(offset) / container.width.coerceAtLeast(1))
+    }
+
+    private fun showTabPeek(index: Int): EdgeFadeRecyclerView {
+        val peek = peekList ?: newTabPeek()
+        binding.drawerSheet.clipChildren = false
+        if (index != peekIndex || peek.visibility != View.VISIBLE) {
+            peekIndex = index
+            bindTabPeek(peek, binding.drawerTabs.getTabAt(index)?.tag)
+            peek.visibility = View.VISIBLE
+        }
+        return peek
+    }
+
+    private fun hideTabPeek() {
+        val peek = peekList ?: return
+        if (peek.isGone) return
+        peek.visibility = View.GONE
+        peekIndex = -1
+        binding.drawerSheet.clipChildren = true
+        // The bar's indicator back under the selected tab.
+        val tabs = binding.drawerTabs
+        if (tabs.selectedTabPosition >= 0) tabs.setScrollPosition(tabs.selectedTabPosition, 0f, false)
+    }
+
+    private fun newTabPeek(): EdgeFadeRecyclerView {
+        val recycler = binding.drawerRecycler
+        val peek = EdgeFadeRecyclerView(context).apply {
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            clipToPadding = false
+            itemAnimator = null
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            // Only ever looked at: the touch stays with the drawer's list.
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            visibility = View.GONE
+        }
+        val adapter = newCellAdapter()
+        peek.adapter = adapter
+        // Spare tiles made while the drawer is idle, so the neighbour doesn't
+        // inflate a screenful on a swipe's first frame. A pool of its own:
+        // a tile belongs to the adapter that made it.
+        val columns = columnCount(viewModel.state.value.prefs)
+        adapter.sizePool(peek.recycledViewPool, columns)
+        adapter.prefillPool(peek, columns)
+        binding.drawerListContainer.addView(peek, binding.drawerListContainer.indexOfChild(recycler) + 1)
+        peekList = peek
+        peekAdapter = adapter
+        return peek
+    }
+
+    // The All tab's header as it last showed, drawn as the neighbour's: the
+    // header is one view, and while another tab shows its top row is gone.
+    private var allHeaderSnapshot: android.graphics.Bitmap? = null
+    private val peekHeader by lazy {
+        android.widget.ImageView(context).apply {
+            scaleType = android.widget.ImageView.ScaleType.MATRIX
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+    }
+
+    // Taken as the All tab is left; kept as it was when it had scrolled
+    // out of sight.
+    private fun snapshotAllHeader() {
+        val holder = listHeader.parent as? View ?: return
+        if (holder.parent !== binding.drawerRecycler || holder.width <= 0 || holder.height <= 0) return
+        val reuse = allHeaderSnapshot?.takeIf { it.width == holder.width && it.height == holder.height }
+        val bitmap = reuse ?: createBitmap(holder.width, holder.height)
+        bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+        holder.draw(android.graphics.Canvas(bitmap))
+        allHeaderSnapshot = bitmap
+    }
+
+    private fun recordHeaderHeight(px: Int) {
+        if (selectedTab == null) allHeaderPx = px
+    }
+
+    // The sort strip the neighbour's list draws over its apps. A group
+    // tab's header is only that strip (the top row is the All tab's), and
+    // the drawer's own is one view, in its list. Room left for it instead
+    // came from the last laid-out header height, which a same-height header
+    // never reported: the tab came in flush at the top and the strip
+    // pushed its apps down once it landed (#464).
+    private val peekSortBars by lazy {
+        DrawerSortBars(context, View(context), viewModel).apply {
+            listBar.layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+    }
+
+    // Whether the All tab's header holds the top row (updateFrequentRow).
+    private fun allTopRowShows(prefs: LauncherPrefs): Boolean =
+        prefs.drawerFrequentRow && viewModel.recentApps(columnCount(prefs)).isNotEmpty()
+
+    // The header a tab's list shows when it is at most the sort strip: any
+    // group tab, and the All tab without its top row. Null for no strip.
+    private fun peekStrip(prefs: LauncherPrefs): View? {
+        if (!prefs.drawerSortButtons || !binding.drawerSearch.text.isNullOrBlank()) return null
+        peekSortBars.show(prefs, topRow = false, list = true)
+        peekSortBars.applyColors(Styles.resolve(context, prefs).of(SurfaceId.DRAWER).text)
+        return peekSortBars.listBar
+    }
+
+    // The neighbour's header and the room left over it: the All tab's
+    // header from its snapshot, else room for its top row; otherwise the
+    // sort strip, drawn.
+    private fun bindPeekHeader(adapter: AppDrawerAdapter, tab: Any?, prefs: LauncherPrefs): Int {
+        val snapshot = allHeaderSnapshot.takeIf { tab == null && allHeaderPx > 0 && it?.height == allHeaderPx }
+        if (snapshot != null) {
+            peekHeader.setImageBitmap(snapshot)
+            // The holder it rides in is a FrameLayout, which measures with
+            // margins.
+            peekHeader.layoutParams = android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, snapshot.height
+            )
+        }
+        val roomForTopRow = snapshot == null && tab == null && allTopRowShows(prefs)
+        adapter.setHeader(
+            when {
+                snapshot != null -> peekHeader
+                roomForTopRow -> null
+                else -> peekStrip(prefs)
+            }
+        )
+        return if (roomForTopRow) allHeaderPx else 0
+    }
+
+    // The tab's apps, laid out as the drawer's list lays them out, from the
+    // top, as a tab picked shows them.
+    private fun bindTabPeek(peek: EdgeFadeRecyclerView, tab: Any?) {
+        val prefs = viewModel.state.value.prefs
+        val list = binding.drawerRecycler
+        val adapter = peekAdapter ?: return
+        val columns = if (currentStyle == DrawerStyle.VERTICAL_GRID) columnCount(prefs) else 1
+        val header = bindPeekHeader(adapter, tab, prefs)
+        peek.setPadding(list.paddingLeft, list.paddingTop + header, list.paddingRight, list.paddingBottom)
+        peek.fadeTop = list.fadeTop
+        peek.fadeBottom = list.fadeBottom
+        adapter.displayMode = this.adapter.displayMode
+        adapter.tileWidthPx = this.adapter.tileWidthPx
+        adapter.tileHeightPx = this.adapter.tileHeightPx
+        adapter.tileContentPx = this.adapter.tileContentPx
+        adapter.tileCompactPx = this.adapter.tileCompactPx
+        lastDisplay?.let { adapter.setDisplay(it.first, it.second, it.third) }
+        val manager = peek.layoutManager as? DrawerLayoutManager
+        if (manager == null || manager.spanCount != columns) {
+            peek.layoutManager = DrawerLayoutManager(context, columns).apply {
+                spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                    override fun getSpanSize(position: Int): Int = adapter.spanSizeAt(position, spanCount)
+                }
+            }
+        }
+        val content = tabContent(tab, prefs)
+        adapter.emptyState = content.emptyState
+        adapter.submit(content.apps, content.folders, prefs.drawerFoldersFirst, listOrder(prefs), replace = true)
+        peek.scrollToPosition(0)
+    }
+
+    // The bar's indicator slides with the swipe, as a pager's tabs do, and
+    // stays put for a wrap past the end (Loop tabs).
+    private fun moveTabIndicator(next: Int, fraction: Float) {
+        val tabs = binding.drawerTabs
+        val current = tabs.selectedTabPosition
+        if (current < 0 || abs(next - current) != 1) return
+        val f = fraction.coerceIn(0f, 1f)
+        if (next > current) {
+            tabs.setScrollPosition(current, f, false)
+        } else {
+            tabs.setScrollPosition(next, 1f - f, false)
+        }
     }
 
     // The tab that way from the selected one, or null at an end with Loop
@@ -249,21 +494,20 @@ class DrawerController(
     // an earlier one. Not while the drawer is still opening, a query
     // filters the list, or Supernova's animations are off.
     //
-    // After a swipe (TabSwipeDrag) the new tab's list comes in from where
-    // the next page would lie, the rest of the width away, in the pager's
-    // settle time for the finger's speed.
+    // A swipe's tab (TabSwipeDrag) has already slid in beside the list: the
+    // list takes its place and the neighbour goes.
     private fun slideInTab(direction: Int) {
         val prefs = viewModel.state.value.prefs
         val list = binding.drawerListContainer
-        val drag = dragSettle
-        dragSettle = null
         list.animate().cancel()
         val filtering = searchingExternally || binding.drawerSearch.text?.isNotEmpty() == true
         val still = !Animations.enabled(prefs) || progress < 1f || list.width == 0
-        if (still || filtering || direction == 0) {
+        val inPlace = swipeLanding || direction == 0
+        if (inPlace || still || filtering) {
             list.translationX = 0f
             list.alpha = 1f
             list.setLayerType(View.LAYER_TYPE_NONE, null)
+            hideTabPeek()
             showFastScroller(true)
             return
         }
@@ -271,21 +515,11 @@ class DrawerController(
         // A layer for the fade: without one, every frame drew the whole list
         // offscreen (about 20ms a frame on the Samsung).
         list.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        val animator = if (drag != null) {
-            val (remaining, velocity) = drag
-            list.translationX = direction * remaining
-            list.alpha = TAB_DRAG_START_ALPHA
-            val ms = PageFlingSettle.durationMs(
-                remaining.toInt(), list.width, velocity, list.resources.displayMetrics.density
-            )
-            list.animate().setDuration(ms.toLong()).setInterpolator(PageFlingSettle.QuinticOut)
-        } else {
-            list.translationX = direction * list.width * TAB_SLIDE_FRACTION
-            list.alpha = 0f
-            list.animate().setDuration(Animations.duration(prefs, TAB_SLIDE_MS))
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
-        }
-        animator.translationX(0f).alpha(1f)
+        list.translationX = direction * list.width * TAB_SLIDE_FRACTION
+        list.alpha = 0f
+        list.animate().setDuration(Animations.duration(prefs, TAB_SLIDE_MS))
+            .setInterpolator(Motion.OUT)
+            .translationX(0f).alpha(1f)
             .withEndAction {
                 list.setLayerType(View.LAYER_TYPE_NONE, null)
                 showFastScroller(true)
@@ -300,7 +534,9 @@ class DrawerController(
         val scroller = binding.drawerFastScroller
         scroller.animate().cancel()
         if (show) {
-            scroller.animate().alpha(1f).setDuration(FAST_SCROLLER_FADE_MS).start()
+            scroller.animate().alpha(1f).setInterpolator(Motion.OUT)
+                .setDuration(Animations.duration(viewModel.state.value.prefs, FAST_SCROLLER_FADE_MS))
+                .start()
         } else {
             scroller.alpha = 0f
         }
@@ -321,14 +557,19 @@ class DrawerController(
     // scroll, and the behavior's own grab never finds the sheet under the
     // finger (the full-screen drag layer sits above it), so a swipe down on
     // the pages left the drawer open. Once a drag reads as down, the page
-    // hands it to the sheet as a close pull (beginClosePull).
+    // hands it to the sheet as a close pull (beginClosePull). A pull that
+    // turns sideways goes back.
     // Lint can't follow the tracker into finish(), which recycles it on
     // every lift and cancel.
     @android.annotation.SuppressLint("Recycle")
     private fun newPageSwipeClose(): RecyclerView.OnItemTouchListener {
-        // Under the list's own slop: the page grid reports a vertical scroll
-        // even with nothing to scroll, and at its slop it takes the stream.
-        val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop / 2
+        // The slop the other styles' sheet starts at: at half of it, the dip
+        // a page swipe can start with closed the drawer (#427). Zoom and Fade
+        // close outright, with nothing to take back, so they wait until the
+        // drag is as long as one that turns the page.
+        val config = android.view.ViewConfiguration.get(context)
+        val slop = config.scaledTouchSlop
+        val outrightSlop = config.scaledPagingTouchSlop
         var downX = 0f
         var downY = 0f
         var pulling = false
@@ -365,7 +606,8 @@ class DrawerController(
                         track(e)
                         val dx = e.rawX - downX
                         val dy = e.rawY - downY
-                        if (dy > slop && dy > abs(dx) && beginClosePull()) {
+                        val closeSlop = if (transition == DrawerTransition.SLIDE_UP) slop else outrightSlop
+                        if (dy > closeSlop && dy > abs(dx) && beginClosePull()) {
                             pulling = true
                             rv.parent?.requestDisallowInterceptTouchEvent(true)
                             pullTo(-dy)
@@ -380,7 +622,18 @@ class DrawerController(
             override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {
                 track(e)
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_MOVE -> pullTo(-(e.rawY - downY))
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX
+                        val dy = e.rawY - downY
+                        if (pulling && PageSwipeGuard.isVerticalSwipe(dx, dy, slop.toFloat()) == false) {
+                            // The page keeps the touch until the lift. Let
+                            // go of now, the hidden widget sheet (edit
+                            // mode's) could take it and slide up.
+                            pulling = false
+                            endPull(0f)
+                        }
+                        if (pulling) pullTo(-dy)
+                    }
                     MotionEvent.ACTION_UP -> finish(rv, cancelled = false)
                     MotionEvent.ACTION_CANCEL -> finish(rv, cancelled = true)
                 }
@@ -582,7 +835,20 @@ class DrawerController(
                 tabs.layoutParams = lp
             }
         }
+        spaceTopRow(underTabs = shown && !below)
         return Pair(if (shown && !below) 0 else endPad, if (shown && below) 0 else endPad)
+    }
+
+    // Under a tab bar the top row keeps as much room above its icons as it
+    // has between its labels and the rule under it; its own padding alone
+    // left them close to the tabs. The search field brings its own room.
+    private fun spaceTopRow(underTabs: Boolean) {
+        val row = binding.drawerFrequentRow
+        val lp = row.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        val top = if (underTabs) context.resources.getDimensionPixelSize(R.dimen.space_ms) else 0
+        if (lp.topMargin == top) return
+        lp.topMargin = top
+        row.layoutParams = lp
     }
 
     // The recents row scrolls away with the app list rather than sitting
@@ -668,6 +934,18 @@ class DrawerController(
             if (right - left == oldRight - oldLeft) return@addOnLayoutChangeListener
             sheet.post { updateFrequentRow() }
         }
+        // A page effect leaves the pages out of view see-through, kept so in
+        // the pager's cache; with the effect gone nothing put them back, and a
+        // page swiped to came up blank (as on the home screen, #374).
+        (binding.drawerPager.getChildAt(0) as? RecyclerView)?.addOnChildAttachStateChangeListener(
+            object : RecyclerView.OnChildAttachStateChangeListener {
+                override fun onChildViewAttachedToWindow(view: View) {
+                    if (appliedPageEffect == ScrollEffect.NONE) PageTransformers.resetTransforms(view)
+                }
+
+                override fun onChildViewDetachedFromWindow(view: View) = Unit
+            }
+        )
         // Paging is the paged style's scrolling, so it does the same.
         binding.drawerPager.registerOnPageChangeCallback(
             object : androidx.viewpager2.widget.ViewPager2.OnPageChangeCallback() {
@@ -826,6 +1104,9 @@ class DrawerController(
                     state != BottomSheetBehavior.STATE_SETTLING
                 ) return
                 val open = slideOffset.coerceIn(0f, 1f)
+                // Let go and on its way down. One that comes back up says
+                // so as it settles open (STATE_EXPANDED).
+                if (state == BottomSheetBehavior.STATE_SETTLING && open < progress) onOpenStateChanged?.invoke(false)
                 if (transition == DrawerTransition.SLIDE_UP) {
                     setProgress(open, translate = false)
                 } else {
@@ -848,10 +1129,15 @@ class DrawerController(
                 val slide = !rebuildingTabs && shownTabIndex >= 0 && direction != 0
                 swipeDirection = 0
                 shownTabIndex = tab.position
+                if (selectedTab == null) snapshotAllHeader()
+                // A rebuilt bar (a group or the work tab coming or going, a
+                // tab's icon) selects the tab already showing again: its
+                // list stays where it was (#432).
+                val sameTab = rebuildingTabs && sameTab(tab.tag, selectedTab)
                 selectedTab = tab.tag
                 // Another tab's list replaces this one outright, from its top.
-                submit(replace = true)
-                binding.drawerRecycler.scrollToPosition(0)
+                submit(replace = !sameTab)
+                if (!sameTab) binding.drawerRecycler.scrollToPosition(0)
                 // submit() has cut the pages; only a query filters again.
                 val query = binding.drawerSearch.text?.toString().orEmpty()
                 if (query.isNotEmpty()) {
@@ -894,6 +1180,7 @@ class DrawerController(
         binding.drawerWorkTurnOn.setOnClickListener { viewModel.setWorkPaused(false) }
         binding.drawerFastScroller.attach(binding.drawerRecycler, binding.drawerFastScrollBubble)
         binding.drawerFastScroller.sections = { adapter.fastScrollSections() }
+        binding.drawerFastScroller.animationMs = { Animations.duration(viewModel.state.value.prefs, it) }
         // The thumb drags the list as a finger would, and drops the keyboard too.
         binding.drawerFastScroller.onDragStart = { if (binding.drawerSearch.hasFocus()) hideKeyboard() }
     }
@@ -962,7 +1249,7 @@ class DrawerController(
         // The tab too: without remember the drawer opens on the default tab.
         if (!prefs.drawerRememberPosition) {
             showDefaultTab(prefs)
-            binding.drawerRecycler.scrollToPosition(0)
+            scrollToStart()
         }
     }
 
@@ -973,7 +1260,16 @@ class DrawerController(
         val prefs = viewModel.state.value.prefs
         if (prefs.drawerRememberPosition) return
         showDefaultTab(prefs)
+        scrollToStart()
+    }
+
+    // The list's top, and the paged style's first page: its pages are a
+    // pager of their own, which kept the page it was left on (#395).
+    private fun scrollToStart() {
         binding.drawerRecycler.scrollToPosition(0)
+        if (currentStyle != DrawerStyle.PAGED_GRID) return
+        val first = pagerAdapter.firstPosition()
+        if (binding.drawerPager.currentItem != first) binding.drawerPager.setCurrentItem(first, false)
     }
 
     // Selects the default tab (else the first) with no slide; a no-op when
@@ -998,14 +1294,14 @@ class DrawerController(
     // a cursor blinks in a field nobody is typing in. A hidden or global-on-tap
     // field never takes focus.
     //
-    // Landscape overrides even that explicit ask: the window is short enough
-    // that the keyboard covers the app list entirely, and the sheet does not
-    // resize under it (adjustNothing), so raising it on open means opening a
-    // drawer with nothing in it. The field stays focusable - one tap still
-    // brings the keyboard up.
+    // A phone in landscape overrides even that explicit ask: the keyboard
+    // would cover the whole app list (DrawerKeyboardRoom). A tablet in
+    // landscape is tall enough and keeps it (#472). The field stays
+    // focusable - one tap still brings the keyboard up.
     private fun focusOnOpen(prefs: LauncherPrefs, forSearch: Boolean) {
-        val wanted = prefs.drawerAutoKeyboard || forSearch
-        if (searchFieldVisible && !searchGlobalOnTap && wanted && !isLandscape()) {
+        val wanted = (prefs.drawerAutoKeyboard || forSearch) &&
+            DrawerKeyboardRoom.hasRoom(isLandscape(), context.resources.configuration.screenHeightDp)
+        if (searchFieldVisible && !searchGlobalOnTap && wanted) {
             binding.drawerSearch.requestFocus()
             showKeyboard()
         }
@@ -1242,6 +1538,7 @@ class DrawerController(
         }
         searchHoldAnimator = android.animation.ValueAnimator.ofFloat(searchHold, target).apply {
             duration = Animations.duration(prefs, SEARCH_HOLD_MS)
+            interpolator = Motion.OUT
             addUpdateListener { animator ->
                 searchHold = animator.animatedValue as Float
                 drawHome()
@@ -1292,7 +1589,7 @@ class DrawerController(
         sheet.visibility = View.VISIBLE
         animateProgress(
             1f, Animations.duration(prefs, SLIDE_MS),
-            android.view.animation.DecelerateInterpolator(),
+            Motion.OUT,
             end = onSettled
         )
         // The sheet never changes state here, so the callback that normally
@@ -1304,19 +1601,19 @@ class DrawerController(
     private fun slideOut(prefs: LauncherPrefs, instant: Boolean = false, settle: SwipeSettle? = null) {
         binding.drawerSheet.animate().cancel()
         isClosing = !instant
+        onOpenStateChanged?.invoke(false)
         animateProgress(
             0f,
             when {
                 instant -> 0L
                 settle != null -> settle.durationMs
-                else -> Animations.duration(prefs, SLIDE_MS)
+                else -> Animations.duration(prefs, DrawerOpenCurve.SLIDE_CLOSE_MS)
             },
-            settle ?: android.view.animation.AccelerateInterpolator()
+            settle ?: Motion.OUT
         ) {
             isClosing = false
             parkSheet()
             resetSearch()
-            onOpenStateChanged?.invoke(false)
         }
     }
 
@@ -1420,12 +1717,12 @@ class DrawerController(
         } else {
             sheet.animate().alpha(1f).scaleX(1f).scaleY(1f)
                 .setDuration(duration)
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .setInterpolator(Motion.OUT)
                 .start()
         }
         // The sheet fades in whole, so only the desktop and scrim follow.
         animateProgress(
-            1f, duration, android.view.animation.DecelerateInterpolator(),
+            1f, duration, Motion.OUT,
             translate = false, content = false, end = onSettled
         )
         // The sheet never changes state here, so the callback that normally
@@ -1439,11 +1736,11 @@ class DrawerController(
         val finish = Runnable {
             parkSheet()
             resetSearch()
-            onOpenStateChanged?.invoke(false)
         }
+        onOpenStateChanged?.invoke(false)
         val duration = if (instant) 0L else Animations.duration(prefs, TRANSITION_MS)
         animateProgress(
-            0f, duration, android.view.animation.AccelerateInterpolator(),
+            0f, duration, Motion.OUT,
             translate = false, content = false
         )
         if (duration == 0L) {
@@ -1454,7 +1751,7 @@ class DrawerController(
                 .scaleX(if (zoom) ZOOM_FROM else 1f)
                 .scaleY(if (zoom) ZOOM_FROM else 1f)
                 .setDuration(duration)
-                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                .setInterpolator(Motion.OUT)
                 .withEndAction(finish)
                 .start()
         }
@@ -1613,15 +1910,15 @@ class DrawerController(
         applyStyle(state.prefs)
         applyImeOptions(state.prefs)
         pullToSearch = state.prefs.drawerPullToSearch
-        val drawerScale = iconScale(state.prefs)
+        val drawerScale = drawnIconScale(state.prefs)
         lastDisplay = Triple(drawerScale, state.prefs.drawerLabels, state.prefs)
         // A tile's content height follows the icon size and the labels.
         if (adapter.setDisplay(drawerScale, state.prefs.drawerLabels, state.prefs)) refreshGridRows(state.prefs)
         rebuildTabs(state.prefs)
-        // Work apps pausing or turning back on greys or restores their icons
+        // Apps pausing or turning back on greys or restores their icons
         // in the list and the recents row alike.
-        val pausedChanged = state.pausedWorkProfiles != lastPaused
-        lastPaused = state.pausedWorkProfiles
+        val pausedChanged = state.pausedApps != lastPaused
+        lastPaused = state.pausedApps
         if (pausedChanged) frequentRowKey = null
         val iconsChanged = state.iconGeneration != lastIconGeneration || pausedChanged
         lastIconGeneration = state.iconGeneration
@@ -1846,6 +2143,10 @@ class DrawerController(
         else -> viewModel.visibleApps()
     }
 
+    // The same tab by what it shows: a rebuilt bar holds new group objects.
+    private fun sameTab(a: Any?, b: Any?): Boolean =
+        if (a is DrawerGroup && b is DrawerGroup) a.id == b.id else a === b
+
     // The tab holds the group as it was when the bar was built, and picking
     // its apps doesn't rebuild the bar: read the members from what is stored,
     // or an app just added leaves All without showing up here.
@@ -1855,6 +2156,33 @@ class DrawerController(
     private fun submit(replace: Boolean = false) {
         val prefs = viewModel.state.value.prefs
         val tab = selectedTab
+        val content = tabContent(tab, prefs)
+        adapter.emptyState = content.emptyState
+        val section = tab == null && privateSectionActive(prefs)
+        if (section) updatePrivateSection()
+        adapter.setPrivateSection(
+            if (section) privateSection.root else null,
+            if (section) viewModel.privateApps() else emptyList()
+        )
+        adapter.submit(content.apps, content.folders, prefs.drawerFoldersFirst, listOrder(prefs), replace)
+        revealPrivateSectionIfDue()
+        // The first apps make a tile measurable.
+        if (adapter.tileHeightPx == 0) refreshGridRows(prefs)
+        updatePrivateBar()
+        updateWorkViews()
+        syncPages()
+        updateFrequentRow()
+    }
+
+    private class TabContent(
+        val apps: List<LaunchableApp>,
+        val folders: List<AppDrawerAdapter.FolderEntry>,
+        val emptyState: AppDrawerAdapter.EmptyState?
+    )
+
+    // What a tab lists: the drawer's list for the tab showing, and the
+    // neighbour beside it while a swipe moves the list (bindTabPeek).
+    private fun tabContent(tab: Any?, prefs: LauncherPrefs): TabContent {
         // FOLDER-type groups render on the All (or Personal) list and in the
         // tabs that hold them (TabFolders); a tab that takes its apps out of
         // the main list takes its folders too.
@@ -1891,7 +2219,7 @@ class DrawerController(
                 "${it.userSerial}/${it.packageName}/${it.className}" in excluded
             }
         }
-        adapter.emptyState = (tab as? DrawerGroup)?.let { group ->
+        val emptyState = (tab as? DrawerGroup)?.let { group ->
             AppDrawerAdapter.EmptyState(
                 binding.root.context.getString(R.string.drawer_tab_empty),
                 binding.root.context.getString(R.string.select_apps),
@@ -1899,20 +2227,7 @@ class DrawerController(
                 withAlpha(Styles.resolve(binding.root.context, prefs).of(SurfaceId.DRAWER).text, TAB_TEXT_ALPHA)
             ) { onSelectTabApps(storedTab(group)) }
         }
-        val section = tab == null && privateSectionActive(prefs)
-        if (section) updatePrivateSection()
-        adapter.setPrivateSection(
-            if (section) privateSection.root else null,
-            if (section) viewModel.privateApps() else emptyList()
-        )
-        adapter.submit(apps, folders, prefs.drawerFoldersFirst, listOrder(prefs), replace)
-        revealPrivateSectionIfDue()
-        // The first apps make a tile measurable.
-        if (adapter.tileHeightPx == 0) refreshGridRows(prefs)
-        updatePrivateBar()
-        updateWorkViews()
-        syncPages()
-        updateFrequentRow()
+        return TabContent(apps, folders, emptyState)
     }
 
     private fun listOrder(prefs: LauncherPrefs): AppDrawerAdapter.Order =
@@ -1930,7 +2245,7 @@ class DrawerController(
     // Last icon generation the list was bound at; a change means per-app
     // icons moved even though the app list is identical (DiffUtil would skip).
     private var lastIconGeneration = -1
-    private var lastPaused: Set<Long> = emptySet()
+    private var lastPaused = PausedApps()
 
     private fun updateFrequentRow() {
         val prefs = viewModel.state.value.prefs
@@ -1991,12 +2306,14 @@ class DrawerController(
         binding.drawerFrequentRow.bindLabeled(entries, textColor, columns, sidePaddingDp = 0, look = look)
     }
 
-    // The label prefs LabelStyler reads for the drawer and the badge prefs
-    // decorateIcon reads, so a change to any of them rebinds the recents row.
+    // The label prefs LabelStyler reads for the drawer (its style too) and the
+    // badge prefs decorateIcon reads, so a change to any of them rebinds the
+    // recents row.
     private fun styleKey(prefs: LauncherPrefs): String =
         listOf(
-            prefs.labelSize, prefs.labelColor, prefs.labelShadow, prefs.labelFont,
-            prefs.labelSingleLine, prefs.labelEvenRows, prefs.labelConfig, prefs.drawerLabels,
+            prefs.styleConfig, prefs.labelSize, prefs.labelColor, prefs.labelShadow, prefs.labelFont,
+            prefs.labelSingleLine, LabelStyler.evenRows(LabelContext.DRAWER, prefs),
+            prefs.labelConfig, prefs.drawerLabels,
             prefs.badges, prefs.badgeStyle, prefs.badgeCounts, prefs.badgeApps,
             prefs.badgeColor, prefs.badgePosition, prefs.badgeScale, prefs.badgeTextColor,
             prefs.badgeCornerRadius, prefs.badgeOutline, prefs.badgeOnCorner
@@ -2020,7 +2337,7 @@ class DrawerController(
             return (tileLook.iconPx * tileLook.fit.iconScale).roundToInt().coerceAtLeast(1) to tileLook.fit.labelScale
         }
         val baseDp = if (currentStyle == DrawerStyle.VERTICAL_LIST) ROW_ICON_DP else TILE_ICON_DP
-        val iconSizePx = (context.dp(baseDp) * iconScale(prefs)).toInt()
+        val iconSizePx = (context.dp(baseDp) * drawnIconScale(prefs)).toInt()
             .coerceAtMost((gridWidthPx() / columns - context.dp(TILE_SIDE_PADDING_DP)).coerceAtLeast(1))
         return iconSizePx to 1f
     }
@@ -2050,6 +2367,7 @@ class DrawerController(
         } else {
             if (header.parent === sheet) sheet.removeView(header)
             adapter.setHeader(if (headerVisible) header else null)
+            if (!headerVisible) recordHeaderHeight(0)
         }
     }
 
@@ -2221,6 +2539,7 @@ class DrawerController(
         }
         shownTabIndex = target
         selectedTab = tabs.getTabAt(target)?.tag
+        if (tabSwipeable()) peekList ?: newTabPeek()
     }
 
     // Reconfigures layout manager, cell sizing, background, and scrubber when
@@ -2228,9 +2547,10 @@ class DrawerController(
     private fun applyStyle(prefs: LauncherPrefs) {
         val key = listOf(
             prefs.drawerStyle, prefs.drawerColumns, prefs.drawerRows,
+            prefs.drawerColumnsLand, prefs.drawerRowsLand,
             prefs.drawerBgOpacity,
             prefs.drawerFastScroller, prefs.drawerBgColor,
-            prefs.styleConfig, prefs.paletteSource, prefs.paletteSeed,
+            prefs.styleConfig, prefs.paletteSource, prefs.paletteSeed, prefs.themedIcons,
             prefs.searchBarConfig, prefs.drawerTabBar, prefs.drawerTabStyle, prefs.drawerTabAlign,
             prefs.drawerScrubberColor,
             prefs.drawerActionButtons, prefs.drawerTransition,
@@ -2425,36 +2745,37 @@ class DrawerController(
                 adapter.prefillPool(recycler, columns)
                 refreshGridRows(prefs)
                 // Before the first layout there is no height to share out.
-                if (prefs.drawerRows > 0 && recycler.height == 0) {
+                if (setRows(prefs) > 0 && recycler.height == 0) {
                     recycler.doOnLayout { refreshGridRows(viewModel.state.value.prefs) }
                 }
-                recycler.layoutManager = DrawerLayoutManager(context, columns).apply {
-                    spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
-                        override fun getSpanSize(position: Int): Int =
-                            adapter.spanSizeAt(position, columns)
+                setListLayout(
+                    recycler,
+                    DrawerLayoutManager(context, columns).apply {
+                        spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                            override fun getSpanSize(position: Int): Int =
+                                adapter.spanSizeAt(position, columns)
+                        }
                     }
-                }
+                )
             }
             DrawerStyle.VERTICAL_LIST -> {
                 adapter.tileHeightPx = 0
                 adapter.displayMode = AppDrawerAdapter.DisplayMode.ROW
                 // One column: a list, with the grid's scrollbar arithmetic.
-                recycler.layoutManager = DrawerLayoutManager(context, 1)
+                setListLayout(recycler, DrawerLayoutManager(context, 1))
             }
             DrawerStyle.PAGED_GRID -> {
                 adapter.tileHeightPx = 0
                 adapter.displayMode = AppDrawerAdapter.DisplayMode.TILE
                 // The flat list only shows here when there is nothing to
                 // page: the empty state or the search rows, all full-width.
-                recycler.layoutManager = DrawerLayoutManager(context, 1)
+                setListLayout(recycler, DrawerLayoutManager(context, 1))
             }
         }
         val paged = currentStyle == DrawerStyle.PAGED_GRID
         applyListVisibility()
         placeListHeader()
-        binding.drawerPager.setPageTransformer(
-            if (paged) PageTransformers.forEffect(prefs.drawerPageEffect) else null
-        )
+        applyPageEffect(if (paged) prefs.drawerPageEffect else ScrollEffect.NONE)
         syncPages()
         adapter.notifyDataSetChanged()
 
@@ -2480,6 +2801,17 @@ class DrawerController(
             if (resolvedDrawer.surface ushr 24 < 250) 0f else 12f * context.resources.displayMetrics.density
 
         updateFastScrollerVisibility()
+    }
+
+    // A new layout manager starts at the list's top. A style pass comes with
+    // no change of style too: the system bars' insets or the window size
+    // moving, the wallpaper's colours. With the drawer kept behind an app,
+    // the kept scroll jumped to the top on the way back (#432), so the old
+    // manager's place goes to the new one.
+    private fun setListLayout(recycler: RecyclerView, manager: RecyclerView.LayoutManager) {
+        val kept = recycler.layoutManager?.onSaveInstanceState()
+        recycler.layoutManager = manager
+        if (kept != null) manager.onRestoreInstanceState(kept)
     }
 
     // Re-applies colors after an out-of-band style invalidation (wallpaper
@@ -2519,12 +2851,14 @@ class DrawerController(
 
     private fun sidePaddingPx(): Int = context.dp(viewModel.state.value.prefs.drawerPaddingH)
 
-    // Columns for the current window. A count the user set is a PORTRAIT
-    // count: honouring it literally in landscape stretches four columns over
-    // a window twice as wide, so it is scaled to keep the cell the same size
-    // it has in portrait. With no count set, both orientations derive from
-    // the available width and land there anyway.
+    // Columns for the current window. Landscape has a grid of its own, as
+    // the reference does (#472): a landscape count set there is used as it
+    // is. Left at Auto, the portrait count stands in for it, scaled: taken
+    // literally in landscape it stretches four columns over a window twice
+    // as wide, so it keeps the cell the size it has in portrait. With no
+    // count set at all, both orientations derive from the available width.
     private fun columnCount(prefs: LauncherPrefs): Int {
+        if (isLandscape() && prefs.drawerColumnsLand > 0) return prefs.drawerColumnsLand
         val metrics = context.resources.displayMetrics
         // The automatic cell grows with the icon it has to hold, and starts
         // wider on a tablet: ten 48dp icons across a 10" screen is a contact
@@ -2552,12 +2886,44 @@ class DrawerController(
         if (currentStyle == DrawerStyle.VERTICAL_GRID) adapter.tileLook(context) else null
 
     // The drawer's own icon size, or the desktop's when it follows that.
+    // This is the size asked for: the grid is laid out against it, so a
+    // home cell shrinking an icon never moves the drawer's columns or rows.
     private fun iconScale(prefs: LauncherPrefs): Float =
         if (prefs.drawerMatchDesktop) prefs.iconScale else prefs.drawerIconScale
+
+    // The size the drawer DRAWS an icon at: while it follows the desktop,
+    // the desktop's drawn icon, which a cell too small for the size has
+    // shrunk (IconFitRoom). One Icon size value is then one icon size on
+    // the home screen, in the dock and here, labels or no labels (#383).
+    private fun drawnIconScale(prefs: LauncherPrefs): Float {
+        val scale = iconScale(prefs)
+        if (!prefs.drawerMatchDesktop) return scale
+        val box = (context.dp(IconFitRoom.BASE_DP) * scale).toInt()
+        val fit = IconFitRoom.desktopFit(
+            prefs.gridCols, prefs.gridRows, box, context.dp(IconFitRoom.PADDING_DP)
+        )
+        return scale * fit
+    }
+
+    // The desktop's cell changed size while the prefs did not, so the icon
+    // the drawer draws changed with it (#383).
+    fun onDesktopRoomChanged() {
+        val prefs = viewModel.state.value.prefs
+        if (!prefs.drawerMatchDesktop) return
+        if (adapter.setDisplay(drawnIconScale(prefs), prefs.drawerLabels, prefs)) refreshGridRows(prefs)
+    }
 
     private fun isLandscape(): Boolean =
         context.resources.configuration.orientation ==
             android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    // A landscape row count the user set (#472), used as it is, unlike the
+    // portrait count standing in for it.
+    private fun landRowsSet(prefs: LauncherPrefs): Boolean = isLandscape() && prefs.drawerRowsLand > 0
+
+    // The row count set for the current window; 0 for Auto.
+    private fun setRows(prefs: LauncherPrefs): Int =
+        if (landRowsSet(prefs)) prefs.drawerRowsLand else prefs.drawerRows
 
     // The window rotated or was resized under a live drawer. Column counts,
     // page cuts and inset padding are all measured against it, and none of
@@ -2585,6 +2951,10 @@ class DrawerController(
             infinite && pages.size > 1 -> pages.size * INFINITE_LOOPS
             else -> pages.size
         }
+
+        // Where the first page is. Wrapping works by starting deep inside a
+        // repeated list, so the first page has somewhere to scroll back to.
+        fun firstPosition(): Int = if (infinite && pages.size > 1) pages.size * (INFINITE_LOOPS / 2) else 0
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageHolder {
             val recycler = RecyclerView(parent.context).apply {
@@ -2647,6 +3017,19 @@ class DrawerController(
     }
 
     private val pagerAdapter by lazy { DrawerPagerAdapter() }
+
+    private var appliedPageEffect: ScrollEffect? = null
+
+    // The paged drawer's page effect. The old one's leftovers (alpha,
+    // rotation) come off the pages laid out now; the rest on attach.
+    private fun applyPageEffect(effect: ScrollEffect) {
+        if (effect == appliedPageEffect) return
+        appliedPageEffect = effect
+        (binding.drawerPager.getChildAt(0) as? RecyclerView)?.let { pages ->
+            for (index in 0 until pages.childCount) PageTransformers.resetTransforms(pages.getChildAt(index))
+        }
+        binding.drawerPager.setPageTransformer(PageTransformers.forEffect(effect))
+    }
 
     // The pages beside the one in view are built and bound while it sits
     // still, as the home pager's are. Built on demand, the next page
@@ -2741,18 +3124,16 @@ class DrawerController(
         } else {
             pagerAdapter.notifyDataSetChanged()
         }
-        // Wrapping works by starting deep inside a repeated list, so the first
-        // page has somewhere to scroll back to.
         if (pagerAdapter.infinite && pages.size > 1 && (wasEmpty || pager.currentItem == 0)) {
-            pager.setCurrentItem(pages.size * (INFINITE_LOOPS / 2), false)
+            pager.setCurrentItem(pagerAdapter.firstPosition(), false)
         }
         if (pages.size > 1) stockSparePages(perPage)
     }
 
     // Rows a page holds. 0 keeps the original derive-from-height behavior. A
-    // row count the user set is, like the column count, a portrait number:
-    // landscape has room for fewer rows, and honouring it there cuts pages
-    // taller than the pager that silently lose their last row.
+    // portrait row count standing in for landscape (its own left at Auto),
+    // and a landscape count too many for the window, are held to the rows
+    // that fit: pages taller than the pager silently lose their last row.
     // A row is a tile's height: at least the minimum item_drawer_app
     // declares, never less. A tile's icon box grows with the icon size
     // (AppDrawerAdapter), and the row with it; a smaller icon leaves the
@@ -2771,13 +3152,15 @@ class DrawerController(
     private fun refreshGridRows(prefs: LauncherPrefs) {
         if (currentStyle != DrawerStyle.VERTICAL_GRID) return
         val recycler = binding.drawerRecycler
-        val rows = prefs.drawerRows
+        val rows = setRows(prefs)
         val height = gridRowsHeight()
         if (height > 0) IconFitRoom.drawerHeightPx = height
         val measured = if (rows > 0 && height > 0) adapter.measureTile(recycler) else null
         val content = measured?.get(0) ?: 0
         val compact = measured?.get(1) ?: 0
-        val rowHeight = if (measured == null) 0 else DrawerTileFit.rowHeight(height, rows, compact, isLandscape())
+        // A portrait count standing in for landscape keeps the floor.
+        val floored = isLandscape() && !landRowsSet(prefs)
+        val rowHeight = if (measured == null) 0 else DrawerTileFit.rowHeight(height, rows, compact, floored)
         if (rowHeight == adapter.tileHeightPx && content == adapter.tileContentPx &&
             compact == adapter.tileCompactPx
         ) {
@@ -2831,6 +3214,7 @@ class DrawerController(
         val rowHeight = minTileHeightPx(prefs)
         // The pager's bottom padding keeps the navigation bar's strip.
         val fits = ((pager.height - pager.paddingTop - pager.paddingBottom) / rowHeight).coerceAtLeast(2)
+        if (landRowsSet(prefs)) return minOf(prefs.drawerRowsLand, fits)
         return prefs.drawerRows.takeIf { it > 0 }
             ?.let { if (isLandscape()) minOf(it, fits) else it }
             ?: fits.coerceAtLeast(3)
@@ -2877,9 +3261,8 @@ class DrawerController(
         // A switched-to tab's list starts a quarter of its width aside and
         // settles in this long (before the animation speed pref).
         const val TAB_SLIDE_FRACTION = 0.25f
-        const val TAB_SLIDE_MS = 220L
+        const val TAB_SLIDE_MS = 160L
         // A swiped-to tab's list fades up from here as it settles.
-        const val TAB_DRAG_START_ALPHA = 0.5f
         const val FAST_SCROLLER_FADE_MS = 150L
         // The Bubble tab type's pill: fully round, 6dp inside the bar's
         // height at top and bottom.
