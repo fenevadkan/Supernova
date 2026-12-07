@@ -1,6 +1,8 @@
 package com.supernova.launcher
 
 import android.app.Application
+import android.content.res.Resources
+import android.os.LocaleList
 import android.util.Log
 import com.supernova.launcher.data.DeviceProfile
 import com.supernova.launcher.ui.AnimationScale
@@ -25,6 +27,30 @@ class SupernovaApp : Application() {
         com.supernova.launcher.data.StoreRecovery.install(this)
         applyStoredTheme()
         followLauncherAnimations()
+        AppLanguage.install(this)
+    }
+
+    // Android 12 and older: the app's strings in the language picked in
+    // Settings (AppLanguage), null while it follows the phone's.
+    private var languageTags = ""
+    private var languageResources: Resources? = null
+
+    override fun getResources(): Resources = languageResources ?: super.getResources()
+
+    // The phone's languages, best match for the app first, as Android sets
+    // the process default from them (AppLanguage.keepPhoneDefault).
+    val phoneLocales: LocaleList get() = super.getResources().configuration.locales
+
+    // The language this process's own strings come in, as BCP 47 tags; ""
+    // for the phone's. Android 13 and later do this themselves.
+    fun useLanguage(tags: String) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU || tags == languageTags) return
+        languageTags = tags
+        languageResources = tags.takeIf { it.isNotEmpty() }?.let {
+            // Follows the phone's other changes (dark theme, font size), as
+            // any context made this way does.
+            createConfigurationContext(AppLanguage.overrideFor(it)).resources
+        }
     }
 
     // The launcher's animations follow its own switch, whatever the

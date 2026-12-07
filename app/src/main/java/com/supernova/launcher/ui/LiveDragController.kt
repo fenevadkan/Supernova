@@ -5,7 +5,6 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -35,6 +34,7 @@ import com.supernova.launcher.data.LaunchableApp
 import com.supernova.launcher.data.LauncherItem
 import com.supernova.launcher.data.LauncherPrefs
 import com.supernova.launcher.data.LauncherRepository
+import com.supernova.launcher.data.SystemApps
 import com.supernova.launcher.data.WorkspaceGeometry
 import com.supernova.launcher.data.isLargeIcon
 import com.supernova.launcher.databinding.ActivityLauncherBinding
@@ -126,10 +126,9 @@ class LiveDragController(
         // Geometry the settle needs: cell size, icon boxes, the dock icon's
         // top inset, the desktop icon base and the pixel padding of an item.
         fun currentCellSizePx(): Pair<Int, Int>
+        // The box an icon is asked to draw at, before a cell too small for
+        // it shrinks it (fittedIconPx).
         fun desktopIconBoxPx(prefs: LauncherPrefs): Int
-        // The room a desktop icon needs at its own size, which a smaller
-        // cell shrinks it to fit (WorkspaceCanvas.IconFit).
-        fun desktopIconNeedPx(prefs: LauncherPrefs): android.util.Size
         fun dockIconBoxPx(prefs: LauncherPrefs): Int
         fun dockIconTopInsetPx(): Int
         fun desktopIconBasePx(): Int
@@ -756,6 +755,8 @@ class LiveDragController(
         // this drag's starts there, held at the finger as it is now.
         lifted: RectF? = null
     ): Boolean {
+        // The picture is measured off the icon, which is still pressed in.
+        PressScale.release(anchor)
         val picture = dragPicture(anchor, payload) ?: return false
         // The last drop may still be settling: it finishes first, on its own
         // state, before this drag's takes over (its end, run later, ended
@@ -1025,19 +1026,67 @@ class LiveDragController(
         // it counts as a release over nothing, and a placed widget flies back.
         // Nor does a shortcut row from the add sheet.
         val dockable = activeDragPayload?.let(::dockable) != false
-        if (binding.dockBar.isVisible && dockable) {
-            for (i in 0 until binding.dockBar.childCount) {
-                val slot = binding.dockBar.getChildAt(i)
-                val rank = slot.getTag(R.id.tag_dock_rank) as? Int ?: continue
-                if (slot.screenRect().contains(x, y)) return DragTarget.Dock(slot, rank)
-            }
-        }
+        if (dockable) dockHit(x, y)?.let { return it }
         binding.workspacePager.currentWorkspaceCanvas()?.let { canvas ->
             val page = canvas.getTag(R.id.tag_page) as? Int ?: return@let
             val rect = canvas.screenRect().apply { offset(-pageSlideX(canvas), 0) }
             if (rect.contains(x, y)) return DragTarget.Workspace(canvas, page)
         }
         return DragTarget.None
+    }
+
+    // Whether a drop here is aimed at the dock. Two things count: the picture
+    // the finger is carrying - the icon as the user sees it, which is what
+    // every other drop is measured by - and the finger itself, which used to
+    // be the only one. The picture is lifted around wherever it was pressed,
+    // so an icon let go squarely inside the dock can have its finger a few
+    // pixels under the bar, on the navigation bar, and the drop was refused
+    // with nothing said (#382).
+    private fun aimedAtDock(fingerX: Int, fingerY: Int): Boolean {
+        if (!binding.dockBar.isVisible) return false
+        val bar = binding.dockBar.screenRect()
+        val visual = dragLayer.visualRect()
+        return bar.contains(fingerX, fingerY) ||
+            (visual != null && bar.contains(visual.centerX().toInt(), visual.centerY().toInt()))
+    }
+
+    // The dock slot a drop lands in. The bar itself is the drop area, not the
+    // slot boxes inside it: the bar's vertical padding is a setting, and at
+    // its widest it leaves those boxes a few pixels tall in the middle of a
+    // dock that still looks its full size, so drops aimed straight at it were
+    // refused with nothing said (#382). Which slot is then a question of x
+    // alone - the nearest one when the aim falls in the bar's side padding.
+    private fun dockHit(fingerX: Int, fingerY: Int): DragTarget.Dock? {
+        if (!aimedAtDock(fingerX, fingerY)) return null
+        val bar = binding.dockBar
+        // The finger picks the slot while it is on the bar, as it always
+        // has; it is only when the drop was aimed by the picture that the
+        // picture picks the column too.
+        val visual = dragLayer.visualRect()
+        val aimX = if (visual != null && !bar.screenRect().contains(fingerX, fingerY)) {
+            visual.centerX().toInt()
+        } else {
+            fingerX
+        }
+        var nearest: DragTarget.Dock? = null
+        var nearestGap = Int.MAX_VALUE
+        for (i in 0 until bar.childCount) {
+            val slot = bar.getChildAt(i)
+            val rank = slot.getTag(R.id.tag_dock_rank) as? Int ?: continue
+            val box = slot.screenRect()
+            // Zero for the column the aim is in, so it wins outright; the
+            // rest compete on how far outside it they are.
+            val gap = if (aimX >= box.left && aimX < box.right) {
+                0
+            } else {
+                minOf(abs(aimX - box.left), abs(aimX - box.right))
+            }
+            if (gap < nearestGap) {
+                nearestGap = gap
+                nearest = DragTarget.Dock(slot, rank)
+            }
+        }
+        return nearest
     }
 
     // How far the page holding this canvas is from where it will come to
@@ -1267,7 +1316,7 @@ class LiveDragController(
         dropHaptic(landed = false)
         // A widget let go over the dock: findDragTarget keeps it off the dock,
         // and the fly-back alone didn't say why.
-        val overDock = binding.dockBar.isShown && binding.dockBar.screenRect().contains(rawX.toInt(), rawY.toInt())
+        val overDock = aimedAtDock(rawX.toInt(), rawY.toInt())
         if (overDock && !dockable(payload)) {
             val why = if (isWidgetPayload(payload)) R.string.widget_not_in_dock else R.string.shortcut_not_in_dock
             android.widget.Toast.makeText(context, why, android.widget.Toast.LENGTH_SHORT).show()
@@ -1278,9 +1327,16 @@ class LiveDragController(
         // was lifted from having gone at the pickup, and fades if that icon
         // isn't in view.
         dragSourceView = currentDragSource(payload)
-        val folderId = (payload as? DragPayload.ExistingItem)?.let { itemById(it.itemId) }
-            ?.takeIf { it.container == ContainerType.FOLDER }?.folderId
-        val source = if (folderId != null) viewsOfItem(folderId).firstOrNull(::isOnScreen) else dragSourceView
+        // From a folder inside a folder (#369), the nearest of them whose
+        // icon is in view.
+        val holders = (payload as? DragPayload.ExistingItem)
+            ?.let { com.supernova.launcher.data.NestedFolders.holders(viewModel.state.value.model.items, it.itemId) }
+            .orEmpty()
+        val source = if (holders.isNotEmpty()) {
+            holders.firstNotNullOfOrNull { holder -> viewsOfItem(holder.id).firstOrNull(::isOnScreen) }
+        } else {
+            dragSourceView
+        }
         val home = source?.takeIf {
             it.isShown && !dragFromDrawer && payload !is DragPayload.NewWidget && payload !is DragPayload.NewShortcut
         }
@@ -1404,15 +1460,12 @@ class LiveDragController(
         // A large icon lands on the 2x2 cells the hover outlined, at its
         // own size: it brings its own view.
         val (span, cells) = largeIconCells(payload, p)
-        val need = host.desktopIconNeedPx(prefs)
         val iconCellW = cellSize(canvas.width, prefs.gridCols)
         val iconCellH = cellSize(canvas.height, prefs.gridRows)
-        val fit = iconFitScale(iconCellW, iconCellH, need.width, need.height)
-        val box = largeIconBoxPx(
-            span, iconCellW, iconCellH, (host.desktopIconBoxPx(prefs) * fit).roundToInt(),
-            (context.dp(ICON_ITEM_PADDING_DP) * fit).roundToInt()
-        )
-        val item = desktopItemFrame(prefs, box, fit)
+        val padPx = context.dp(ICON_ITEM_PADDING_DP)
+        val fitted = fittedIconPx(iconCellW, iconCellH, host.desktopIconBoxPx(prefs), padPx)
+        val box = largeIconBoxPx(span, iconCellW, iconCellH, fitted, padPx)
+        val item = desktopItemFrame(prefs, box)
         val centerX = cells?.let { (it.left + it.right) / 2f / prefs.gridCols } ?: p[2]
         val centerY = cells?.let { (it.top + it.bottom) / 2f / prefs.gridRows } ?: p[3]
         val left = iconOrigin(centerX, canvas.width, item.width) + item.iconLeft
@@ -1442,10 +1495,10 @@ class LiveDragController(
     // The frame of the item a drop is about to lay out. An item moved on the
     // desktop brings its own view, laid out as the drop will lay it out
     // again, label and all. Anything else is built from the parts: the icon
-    // box over one line of label (twice labelLift, about 16dp at the default
-    // size), padded all round, so the icon sits labelLift above the item's
-    // centre.
-    private fun desktopItemFrame(prefs: LauncherPrefs, box: Int, fit: Float): ItemFrame {
+    // box over the gap and one line of label (about 16dp at the default
+    // size), padded all round, so the icon sits half of those above the
+    // item's centre.
+    private fun desktopItemFrame(prefs: LauncherPrefs, box: Int): ItemFrame {
         val source = dragSourceView?.takeIf { it.parent is WorkspaceCanvas && it.height > 0 }
         val icon = source?.findViewById<View>(R.id.icon)
         if (source != null && icon != null) {
@@ -1453,10 +1506,11 @@ class LiveDragController(
                 source.width, source.height, icon.left, icon.top, iconAnchorHeight(source, source.height)
             )
         }
-        val pad = (context.dp(ICON_ITEM_PADDING_DP) * fit).roundToInt()
-        val labelLift = if (prefs.showLabels) (context.dp(8) * fit).roundToInt() else 0
-        val content = max(box, (host.desktopIconBasePx() * fit).roundToInt())
-        return ItemFrame(content + pad * 2, box + labelLift * 2 + pad * 2, pad + (content - box) / 2, pad)
+        val pad = context.dp(ICON_ITEM_PADDING_DP)
+        val gap = context.resources.getDimensionPixelSize(R.dimen.icon_label_gap)
+        val labelHeight = if (prefs.showLabels) gap + context.dp(LABEL_LINE_DP) else 0
+        val content = max(box, host.desktopIconBasePx())
+        return ItemFrame(content + pad * 2, box + labelHeight + pad * 2, pad + (content - box) / 2, pad)
     }
 
     private fun dockIconRect(slot: View, prefs: LauncherPrefs): RectF {
@@ -1658,12 +1712,10 @@ class LiveDragController(
         is DragPayload.NewWidget, is DragPayload.NewShortcut -> null
     }
 
-    private fun isUninstallable(packageName: String): Boolean =
-        runCatching {
-            val info = context.packageManager.getApplicationInfo(packageName, 0)
-            info.flags and ApplicationInfo.FLAG_SYSTEM == 0 ||
-                info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0
-        }.getOrDefault(false)
+    private fun isUninstallable(app: LaunchableApp): Boolean =
+        SystemApps.isSystem(
+            context, app.packageName, viewModel.appCatalog().userForSerial(app.userSerial)
+        ) == false
 
     private fun showDropTargetBar() {
         val prefs = viewModel.state.value.prefs
@@ -1679,10 +1731,11 @@ class LiveDragController(
         )
         binding.dropAppInfo.visibility = if (app != null) View.VISIBLE else View.GONE
         binding.dropUninstall.visibility =
-            if (app != null && isUninstallable(app.packageName)) View.VISIBLE else View.GONE
+            if (app != null && isUninstallable(app)) View.VISIBLE else View.GONE
         binding.dropTargetBar.animate().cancel()
         if (Animations.enabled(prefs)) {
-            binding.dropTargetBar.animate().alpha(1f).setDuration(150).start()
+            binding.dropTargetBar.animate().alpha(1f).setInterpolator(Motion.OUT)
+                .setDuration(Animations.duration(prefs, DROP_BAR_FADE_MS)).start()
         } else {
             binding.dropTargetBar.alpha = 1f
         }
@@ -1691,8 +1744,10 @@ class LiveDragController(
     private fun hideDropTargetBar() {
         if (binding.dropTargetBar.alpha == 0f) return
         binding.dropTargetBar.animate().cancel()
-        if (Animations.enabled(viewModel.state.value.prefs)) {
-            binding.dropTargetBar.animate().alpha(0f).setDuration(150).start()
+        val prefs = viewModel.state.value.prefs
+        if (Animations.enabled(prefs)) {
+            binding.dropTargetBar.animate().alpha(0f).setInterpolator(Motion.OUT)
+                .setDuration(Animations.duration(prefs, DROP_BAR_FADE_MS)).start()
         } else {
             binding.dropTargetBar.alpha = 0f
         }
@@ -1721,6 +1776,7 @@ class LiveDragController(
         // How far a finger on a locked layout moves before it hears why the item stays.
         private const val LOCKED_DRAG_DP = 24
         private const val DRAG_SETTLE_MS = 220L
+        private const val DROP_BAR_FADE_MS = 150L
         // Half-width of a dock icon's merge zone, as a share of its slot.
         private const val DOCK_MERGE_ZONE = 0.3f
         private const val DOCK_MERGE_SCALE = 1.15f
@@ -1735,6 +1791,8 @@ class LiveDragController(
         private const val WINDOW_EXIT_DELAY_MS = 400L
 
         private const val ICON_ITEM_PADDING_DP = 4
+        // One line of label at the default size.
+        private const val LABEL_LINE_DP = 16
     }
 }
 

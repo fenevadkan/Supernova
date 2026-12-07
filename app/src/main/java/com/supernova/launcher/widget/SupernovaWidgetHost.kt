@@ -98,13 +98,53 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
 
     var cornerRadiusPx: Float = 0f
         set(value) {
+            if (field == value) return
             field = value
             applyCornerClip()
         }
 
+    // A "Fullscreen" card's widget is the whole screen, which has no
+    // corners to round: the launcher pins a square outline and keeps the
+    // framework's own rounding out, the way a chosen radius does.
+    var squareCorners: Boolean = false
+        set(value) {
+            field = value
+            applyCornerClip()
+        }
+
+    // How far inside its own bounds a fullscreen widget is drawn, and how
+    // round, while the page it fills is pulled down: it takes the gaps a
+    // card has as it comes down and gives them back as it snaps to the
+    // screen again. A clip, not a layout, so every frame of the pull is
+    // cheap.
+    data class CardInset(val x: Float = 0f, val y: Float = 0f, val radius: Float = 0f) {
+        val inUse: Boolean get() = x > 0f || y > 0f || radius > 0f
+    }
+
+    var cardInset: CardInset = CardInset()
+        set(value) {
+            if (field == value) return
+            val was = field
+            field = value
+            // The inset carries its own radius while it lasts; the card's
+            // own (WidgetController's, from the user's setting) is left
+            // alone, so a card that stops being fullscreen keeps it.
+            if (was.inUse != value.inUse) applyCornerClip() else invalidateOutline()
+        }
+
     private val outline = object : ViewOutlineProvider() {
         override fun getOutline(view: View, outline: Outline) {
-            outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+            val inset = cardInset
+            val radius = when {
+                inset.inUse -> inset.radius
+                squareCorners -> 0f
+                else -> cornerRadiusPx
+            }
+            outline.setRoundRect(
+                inset.x.toInt(), inset.y.toInt(),
+                (view.width - inset.x).toInt(), (view.height - inset.y).toInt(),
+                radius
+            )
         }
     }
 
@@ -113,12 +153,12 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
     // public setters - long after any synchronous re-assertion. While the
     // launcher owns a radius, competing writes are ignored.
     override fun setOutlineProvider(provider: ViewOutlineProvider?) {
-        if (cornerRadiusPx > 0f && provider !== outline) return
+        if (pinned && provider !== outline) return
         super.setOutlineProvider(provider)
     }
 
     override fun setClipToOutline(clip: Boolean) {
-        if (cornerRadiusPx > 0f && !clip) return
+        if (pinned && !clip) return
         super.setClipToOutline(clip)
     }
 
@@ -129,8 +169,12 @@ class SupernovaWidgetHostView(context: Context) : AppWidgetHostView(context) {
         applyCornerClip()
     }
 
+    // The launcher owns the shape: a radius it was given, or the square
+    // of a full-page widget. Otherwise the framework keeps its own.
+    private val pinned: Boolean get() = cornerRadiusPx > 0f || squareCorners || cardInset.inUse
+
     private fun applyCornerClip() {
-        if (cornerRadiusPx > 0f) {
+        if (pinned) {
             super.setOutlineProvider(outline)
             super.setClipToOutline(true)
             invalidateOutline()
